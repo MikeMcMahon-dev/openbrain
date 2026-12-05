@@ -77,7 +77,9 @@ Model: `text-embedding-3-small` (1536 dimensions)
 Provider: **OpenRouter** (`OPENROUTER_API_KEY` + `OPENROUTER_BASE_URL=https://openrouter.ai/api/v1`)
 
 This is the standard across Slack ingest and Obsidian/DB import paths to keep vector dimensions consistent.
-No direct OpenAI key is required — all embedding calls route through OpenRouter.
+No direct OpenAI key is required — all embedding calls route through OpenRouter. An `OPENAI_API_KEY`
+in the same environment (open-brain/.env.local has one, for eval Judge B) is never used for
+embeddings. Where each key lives: `docs/embedding-provider-decision.md`, "Where the keys live".
 
 > **Deliberate, cheap (~$0.03 since March 2026), and NOT a leftover from before the Supabase move.**
 > `text-embedding-3-small` is an OpenAI model and **Anthropic has no embeddings API**, so "all-in on
