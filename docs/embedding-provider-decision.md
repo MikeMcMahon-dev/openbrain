@@ -16,6 +16,26 @@ re-investigate it every few months.
 - **Decision: leave it exactly as-is.** At this cost, any change is effort — and re-embed risk —
   chasing pennies.
 
+## Where the keys live (verified 2026-12-05)
+
+This is the one place that says where each key is. Other docs point here instead of repeating it,
+because every repeated copy went stale when the keys moved.
+
+| Key | Used for | Lives in |
+|---|---|---|
+| `OPENROUTER_API_KEY` | **All embeddings**: prod queries and ingest, CI smoke, local retrieval | Vercel env (openbrain project), GitHub Actions secret, `open-brain/.env.local` |
+| `OPENAI_API_KEY` | **Not embeddings.** Eval Judge B (`gpt-4o`); multi-agent-lab evals and OCR | `multi-agent-lab/.env` (where it is used) and a copy in `open-brain/.env.local` for Judge B. Rotate both together. |
+
+- **No longer a location:** `agent-lab/agent_lab/.env`. The keys moved to `multi-agent-lab/.env` on
+  2026-08-24 and the file is gone; only `agent_lab/.env.bak-20260824` remains (untracked, holds a
+  live OpenAI key).
+- **Both keys in one env file broke embeddings** until PR #152: the OpenAI key was sent to OpenRouter,
+  got 401, and retrieval silently ran keyword-only. `embedding_endpoint()` now pairs each URL with its
+  own provider's key.
+- **Check a key without printing it:** OpenAI `GET /v1/models`; OpenRouter `GET /api/v1/key`, which
+  also reports `usage_daily`. Daily usage on the OpenRouter key is prod plus CI, not a leak: that was
+  the trigger for this doc in August and again in December.
+
 ## Why OpenRouter and not Anthropic? (the recurring question)
 
 **Anthropic has no embeddings API.** Claude does not produce embeddings, full stop. "All-in on

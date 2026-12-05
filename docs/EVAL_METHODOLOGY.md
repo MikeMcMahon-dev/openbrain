@@ -76,7 +76,7 @@ Two fully independent judges score each answer:
 | Judge | Model | API |
 |---|---|---|
 | Judge A | `claude-sonnet-4-6` | Anthropic (ANTHROPIC_API_KEY in `.env.local`) |
-| Judge B | `gpt-4o` | OpenAI (OPENAI_API_KEY from agent-lab `.env`) |
+| Judge B | `gpt-4o` | OpenAI (OPENAI_API_KEY in `.env.local`; see constraint 1) |
 
 **Why two judges?**
 
@@ -94,9 +94,9 @@ Two fully independent judges score each answer:
 
 **Graceful degradation:**
 
-If `OPENAI_API_KEY` is unavailable (e.g., agent-lab path not accessible), the harness runs
-in single-judge mode and marks all results as `single_judge=True`. Results are still useful
-but carry less confidence.
+If `OPENAI_API_KEY` is unavailable, the harness refuses to run (see constraint 1). Pass
+`--single-judge` to run anyway; results are then marked `single_judge=True` and carry less
+confidence.
 
 ### Why these sources are authoritative
 

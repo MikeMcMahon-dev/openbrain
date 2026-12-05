@@ -552,6 +552,8 @@ Files added/modified:
 - `scripts/test_query_harness.py` — updated to append to eval_history.md
 - `docs/EVAL_METHODOLOGY.md` — dual-judge methodology documentation
 - `.env.local` — annotation confirming OPENAI_API_KEY is consumed from agent-lab, not stored here
+  *(Superseded 2026-09-25: the key is now stored in `.env.local`. Current locations:
+  `docs/embedding-provider-decision.md`, "Where the keys live".)*
 
 ---
 
