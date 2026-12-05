@@ -678,12 +678,20 @@ def get_db_conn():
     return connect(_db_conninfo(), row_factory=dict_row, prepare_threshold=None)
 
 
-def embedding_request(text: str) -> list[float] | None:
-    embedding_key = os.getenv("OPENAI_API_KEY") or os.getenv("OPENROUTER_API_KEY")
-    if not embedding_key:
-        return None
+def embedding_endpoint() -> tuple[str, str] | None:
+    """(url, key) for the embedding call, or None if no usable key.
 
-    embedding_url = (
+    The key must belong to the provider the URL points at. These used to be chosen
+    independently - key: OPENAI_API_KEY first; URL: OpenRouter first - so an environment
+    holding BOTH keys sent the OpenAI key to OpenRouter and got HTTP 401. Retrieval swallows
+    that and runs lexical-only, so it failed silently: open-brain/.env.local has both keys
+    (OpenAI for eval Judge B), and every local retrieval since ~2026-09-25 had no vector leg.
+    Prod embeds through OpenRouter by decision (docs/embedding-provider-decision.md).
+
+    Rule: an openrouter.ai URL only ever gets OPENROUTER_API_KEY. Any other URL keeps the
+    old order, so every configuration that worked before resolves exactly as it did.
+    """
+    url = (
         os.getenv("OPENAI_EMBEDDING_URL")
         or os.getenv("OPENROUTER_BASE_URL")
         or (
@@ -692,6 +700,18 @@ def embedding_request(text: str) -> list[float] | None:
             else "https://api.openai.com/v1"
         )
     )
+    if "openrouter.ai" in url:
+        key = os.getenv("OPENROUTER_API_KEY")
+    else:
+        key = os.getenv("OPENAI_API_KEY") or os.getenv("OPENROUTER_API_KEY")
+    return (url, key) if key else None
+
+
+def embedding_request(text: str) -> list[float] | None:
+    endpoint = embedding_endpoint()
+    if endpoint is None:
+        return None
+    embedding_url, embedding_key = endpoint
 
     headers = {
         "Content-Type": "application/json",
