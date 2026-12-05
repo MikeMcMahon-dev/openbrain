@@ -177,14 +177,27 @@ def test_listed_current_but_unfetchable_fails(vault):
 
 # --- chunk-integrity-after-ingest --------------------------------------------------------
 
-def test_chunk_check_failure_is_reported(monkeypatch):
+@pytest.fixture
+def fake_root(monkeypatch, tmp_path):
+    """A repo root with the venv python and the check script present, so these tests exercise
+    the subprocess result and not whether THIS machine has open-brain/.venv. CI has no .venv:
+    the first version passed locally and failed in CI (openbrain#146)."""
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    (tmp_path / ".venv" / "bin" / "python3").write_text("")
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "chunk_integrity_check.py").write_text("")
+    monkeypatch.setattr(ob, "__file__", str(tmp_path / "scripts" / "ob_ingest.py"))
+    return tmp_path
+
+
+def test_chunk_check_failure_is_reported(monkeypatch, fake_root):
     monkeypatch.setattr(ob.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
         a, 1, stdout="chunk_integrity_check: FAIL 3 current rows have no chunks\n", stderr=""))
     msg = ob.run_chunk_integrity()
     assert msg and "FAILED" in msg and "no chunks" in msg
 
 
-def test_chunk_check_pass(monkeypatch):
+def test_chunk_check_pass(monkeypatch, fake_root):
     monkeypatch.setattr(ob.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
         a, 0, stdout="chunk_integrity_check: OK\n", stderr=""))
     assert ob.run_chunk_integrity() is None
