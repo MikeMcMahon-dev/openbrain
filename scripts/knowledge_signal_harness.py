@@ -67,12 +67,13 @@ os.environ["OPENBRAIN_READ_TARGET"] = "knowledge"
 from api import knowledge_retrieval as kr  # noqa: E402
 from api._openbrain_api import embedding_request, get_db_conn, retrieve_for_query  # noqa: E402
 
-# What prod serves. Read 2026-12-05 off live search results (`chunked: true`,
-# `component_boost_applied: 2.0`), not from Vercel env (values are encrypted there).
+# What prod serves. Read off live search results, not from Vercel env (values are encrypted
+# there). 2026-12-05 after openbrain#154: `component_boost_applied: 1.0` and
+# `component_vote_added: 0.0012295` (= 0.075/61) on the top component doc.
 # Change these when prod changes; the header flags any run that is not prod.
 PROD_TABLE = "knowledge_chunked"
-PROD_BOOST = 2.0
-PROD_VOTE = 0.0   # OPENBRAIN_COMPONENT_VOTE, unset in prod as of 2026-12-05
+PROD_BOOST = 1.0   # OPENBRAIN_COMPONENT_BOOST; was 2.0 until 2026-12-05
+PROD_VOTE = 0.075  # OPENBRAIN_COMPONENT_VOTE; middle of the 0.05-0.1 window (openbrain#154)
 
 # ---------------------------------------------------------------------------
 # Query set — grounded in the real corpus (discovered 2026-07-30):
@@ -392,9 +393,32 @@ def inv_exact_match_first() -> tuple[str, bool, str]:
                  f"{', '.join(bad)}")
 
 
+def inv_exact_queries_well_posed() -> tuple[str, bool, str]:
+    """exact_match_first only means something if each named doc wins with NO component knob
+    (boost 1.0, vote 0). If it loses there, a miss at prod weights is a tie or a better match,
+    not a burial - re-pick the query. Not "#1 in both retrievers": on knowledge_chunked other
+    docs' chunks compete in the vector list, so a clear winner can be 2nd there (72ee6a9b)."""
+    specs = [s for s in QUERIES if s["kind"] == "exact"]
+    if not specs:
+        return ("exact_queries_well_posed", False, "no exact queries defined - cannot evaluate")
+    saved = (kr._COMPONENT_BOOST, kr._COMPONENT_VOTE)
+    bad = []
+    try:
+        kr._COMPONENT_BOOST, kr._COMPONENT_VOTE = 1.0, 0.0
+        for spec in specs:
+            rank = measure_query(spec)["expected_rank"]
+            if rank != 0:
+                bad.append(f"{spec['doc'][:8]}@{'-' if rank is None else rank}")
+    finally:
+        kr._COMPONENT_BOOST, kr._COMPONENT_VOTE = saved
+    return ("exact_queries_well_posed", not bad,
+            f"{len(specs)}/{len(specs)} named docs first with no component knob" if not bad
+            else f"not first even with no knob (re-pick the query): {', '.join(bad)}")
+
+
 LANDMINES = [inv_owner_isolation, inv_status_default, inv_shim_contract,
              inv_signal_sanity, inv_suppression, inv_boost_safety, inv_vector_recall,
-             inv_exact_match_first]
+             inv_exact_queries_well_posed, inv_exact_match_first]
 
 
 def run_landmines() -> list[tuple[str, bool, str]]:
