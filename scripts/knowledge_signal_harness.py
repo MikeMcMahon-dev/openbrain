@@ -72,6 +72,7 @@ from api._openbrain_api import embedding_request, get_db_conn, retrieve_for_quer
 # Change these when prod changes; the header flags any run that is not prod.
 PROD_TABLE = "knowledge_chunked"
 PROD_BOOST = 2.0
+PROD_VOTE = 0.0   # OPENBRAIN_COMPONENT_VOTE, unset in prod as of 2026-12-05
 
 # ---------------------------------------------------------------------------
 # Query set — grounded in the real corpus (discovered 2026-07-30):
@@ -90,6 +91,18 @@ QUERIES = [
      "owner": _M, "kind": "component", "component": "dns-current-state"},
     {"q": "vlan switch topology trunk ports",
      "owner": _M, "kind": "component", "component": "vlan-switch-topology"},
+    # Added 2026-12-05 so one query cannot carry a prod weight decision: each names the
+    # living doc that should come first, phrased the way it would actually be asked.
+    {"q": "how does claude reach the grafana api",
+     "owner": _M, "kind": "component", "component": "grafana-api-access"},
+    {"q": "certificate renewal current state",
+     "owner": _M, "kind": "component", "component": "cert-renewal-current-state"},
+    {"q": "what does up= do in pmx-01 guest boot order",
+     "owner": _M, "kind": "component", "component": "pmx01-guest-boot-order"},
+    {"q": "pi-hole dns operational gotchas",
+     "owner": _M, "kind": "component", "component": "pihole-gotchas"},
+    {"q": "homelab inventory hosts and services",
+     "owner": _M, "kind": "component", "component": "homelab-inventory"},
     {"q": "ansible playbook block rescue resiliency patterns", "owner": _M, "kind": "relevant"},
     {"q": "proxmox nested virtualization enable", "owner": _M, "kind": "relevant"},
     {"q": "terraform infrastructure as code state", "owner": _M, "kind": "relevant"},
@@ -110,6 +123,8 @@ QUERIES = [
      "owner": _M, "kind": "exact", "doc": "48164bfa-53db-4a3c-9d9a-65cbacc55cd7"},
     {"q": "ChatGPT OpenBrain MCP real OAuth local inference session wrap", "owner": _M,
      "kind": "exact", "doc": "8c775026-8b7b-4386-820e-92f484919781"},
+    {"q": "StanzaLab firmware auto-update test autorun.sh had never run",
+     "owner": _M, "kind": "exact", "doc": "72ee6a9b-cbc1-461e-bde1-a087de2bba99"},
 ]
 
 # The cross-tenant boundary we assert never leaks (Annie must never see Mike's rows).
@@ -182,6 +197,8 @@ def measure_query(spec: dict, n: int = 5) -> dict:
             "component_boost": _fnum(s.get("component_boost_applied")),
             "status": r.get("status"),
             "is_component": any(isinstance(t, str) and t.startswith("component:") for t in tags),
+            "components": [t.split(":", 1)[1] for t in tags
+                           if isinstance(t, str) and t.startswith("component:")],
             "confidence": r.get("confidence"),
             "preview": (r.get("text", "")[:60]).replace("\n", " "),
         })
@@ -189,9 +206,12 @@ def measure_query(spec: dict, n: int = 5) -> dict:
     vsims = [p["vector_similarity"] for p in per if p["vector_similarity"] is not None]
     top1_vsim = per[0]["vector_similarity"] if per else None
     rank5_vsim = per[-1]["vector_similarity"] if per else None
-    # Rank of the first CURRENT component doc, if any surfaced (boost effectiveness).
+    # Rank of the NAMED component doc (current). Until 2026-12-05 this took the first current
+    # component doc of any kind, so a different living doc at #1 counted as a pass.
+    want = spec.get("component")
     comp_rank = next(
-        (p["rank"] for p in per if p["is_component"] and p["status"] == "current"), None)
+        (p["rank"] for p in per if p["status"] == "current" and want in p["components"]),
+        None) if want else None
 
     return {
         "query": q, "owner": owner, "kind": spec["kind"], "n": len(per),
@@ -366,8 +386,10 @@ def inv_exact_match_first() -> tuple[str, bool, str]:
         if rank != 0:
             bad.append(f"{spec['doc'][:8]}@{'-' if rank is None else rank}")
     return ("exact_match_first", not bad,
-            f"{len(specs)}/{len(specs)} first at boost={kr._COMPONENT_BOOST}" if not bad
-            else f"BURIED at boost={kr._COMPONENT_BOOST}: {', '.join(bad)}")
+            f"{len(specs)}/{len(specs)} first at boost={kr._COMPONENT_BOOST} "
+            f"vote={kr._COMPONENT_VOTE}" if not bad
+            else f"BURIED at boost={kr._COMPONENT_BOOST} vote={kr._COMPONENT_VOTE}: "
+                 f"{', '.join(bad)}")
 
 
 LANDMINES = [inv_owner_isolation, inv_status_default, inv_shim_contract,
@@ -388,12 +410,15 @@ def run_landmines() -> list[tuple[str, bool, str]]:
 # ---------------------------------------------------------------------------
 # Boost sweep — how far up does the DNS component:current doc move per weight?
 # ---------------------------------------------------------------------------
-def run_sweep(weights=(1.0, 1.5, 2.0, 3.0, 5.0)) -> list[dict]:
-    saved = kr._COMPONENT_BOOST
+def run_sweep(weights=(1.0, 1.5, 2.0, 3.0, 5.0), knob: str = "_COMPONENT_BOOST") -> list[dict]:
+    """Sweep one scoring knob; the other is held where it is (vote sweep: boost forced to 1.0)."""
+    saved = (kr._COMPONENT_BOOST, kr._COMPONENT_VOTE)
     rows = []
     try:
+        if knob == "_COMPONENT_VOTE":
+            kr._COMPONENT_BOOST = 1.0
         for w in weights:
-            kr._COMPONENT_BOOST = w
+            setattr(kr, knob, w)
             recs = [measure_query(s) for s in QUERIES if s["kind"] in ("component", "exact")]
             for r in recs:
                 rows.append({"weight": w, "query": r["query"], "kind": r["kind"],
@@ -401,7 +426,7 @@ def run_sweep(weights=(1.0, 1.5, 2.0, 3.0, 5.0)) -> list[dict]:
                              "expected_rank": r["expected_rank"],
                              "top1_vsim": r["top1_vsim"], "n": r["n"]})
     finally:
-        kr._COMPONENT_BOOST = saved
+        kr._COMPONENT_BOOST, kr._COMPONENT_VOTE = saved
     return rows
 
 
@@ -460,8 +485,8 @@ def print_landmines(results: list[tuple[str, bool, str]]) -> bool:
     return all_ok
 
 
-def print_sweep(rows: list[dict]) -> None:
-    print("\n=== COMPONENT-BOOST SWEEP: what it lifts (component) AND what it buries (exact) ===")
+def print_sweep(rows: list[dict], title: str = "COMPONENT-BOOST SWEEP") -> None:
+    print(f"\n=== {title}: what it lifts (component) AND what it buries (exact) ===")
     print("  component: rank of the component:current doc (lower is better)")
     print("  exact:     rank of the named plain doc - must be 0; '-' = pushed out of the top 5")
     print(f"  {'weight':>7} {'kind':<9} {'query':<40} {'rank':>5} {'top1_vsim':>9}")
@@ -482,9 +507,14 @@ def main() -> int:
                     help=f"read table (default {PROD_TABLE}, what prod serves)")
     ap.add_argument("--boost", type=float, default=PROD_BOOST,
                     help=f"component boost (default {PROD_BOOST}, the prod value)")
+    ap.add_argument("--vote", type=float, default=PROD_VOTE,
+                    help=f"component vote weight (default {PROD_VOTE}, the prod value)")
+    ap.add_argument("--vote-sweep", action="store_true",
+                    help="sweep the additive vote weight with the multiplier off")
     args = ap.parse_args()
     os.environ["OPENBRAIN_KNOWLEDGE_TABLE"] = args.table
     kr._COMPONENT_BOOST = args.boost
+    kr._COMPONENT_VOTE = args.vote
 
     # Retrieval swallows an embedding failure and quietly runs lexical-only. Every number
     # below would then describe a system prod is not (2026-12-05: a 401 from an expired
@@ -503,10 +533,14 @@ def main() -> int:
 
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     print(f"Knowledge Signal & Landmine Harness — {ts}")
-    print(f"READ_TARGET={os.environ['OPENBRAIN_READ_TARGET']} table={kr._knowledge_table()} "
-          f"boost={kr._COMPONENT_BOOST} suppression_floor={kr._VECTOR_SUPPRESSION_FLOOR}")
-    if (kr._knowledge_table(), kr._COMPONENT_BOOST) != (PROD_TABLE, PROD_BOOST):
-        print(f"  NOTE: not the prod configuration ({PROD_TABLE}, boost {PROD_BOOST})")
+    print(f"READ_TARGET={os.environ['OPENBRAIN_READ_TARGET']} "
+          f"table={kr._knowledge_table()} "
+          f"boost={kr._COMPONENT_BOOST} vote={kr._COMPONENT_VOTE} "
+          f"suppression_floor={kr._VECTOR_SUPPRESSION_FLOOR}")
+    if (kr._knowledge_table(), kr._COMPONENT_BOOST, kr._COMPONENT_VOTE) != (
+            PROD_TABLE, PROD_BOOST, PROD_VOTE):
+        print(f"  NOTE: not the prod configuration ({PROD_TABLE}, boost {PROD_BOOST}, "
+              f"vote {PROD_VOTE})")
 
     payload: dict = {"timestamp": ts}
 
@@ -522,6 +556,12 @@ def main() -> int:
         sweep = run_sweep()
         print_sweep(sweep)
         payload["sweep"] = sweep
+
+    if args.vote_sweep:
+        vsweep = run_sweep((0.0, 0.02, 0.03, 0.05, 0.075, 0.1, 0.125, 0.15, 0.2, 0.3),
+                           knob="_COMPONENT_VOTE")
+        print_sweep(vsweep, "COMPONENT-VOTE SWEEP (boost 1.0)")
+        payload["vote_sweep"] = vsweep
 
     landmines = run_landmines()
     all_ok = print_landmines(landmines)

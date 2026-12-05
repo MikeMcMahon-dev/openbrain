@@ -61,6 +61,15 @@ def _env_float(name: str, default: float) -> float:
 # out-ranking them. 1.0 = OFF (no behavior change) until the weight is tuned.
 _COMPONENT_BOOST = _env_float("OPENBRAIN_COMPONENT_BOOST", 1.0)
 
+# Component vote (2026-12-05): the additive alternative to the multiplier above. Current
+# living docs form a third ranked list - ordered by their own fused score, one entry per
+# document - and each gets `weight / (_RRF_K + doc_rank + 1)` added, as if a third retriever
+# had voted for it. A multiplier scales with the row's score, so in RRF's narrow band 2.0
+# lifted a moderately-matching living doc past a note that was #1 in BOTH retrievers. The
+# vote's lift is capped (<= weight/61). Pick the weight from the signal harness sweep, both
+# directions. 0.0 = OFF.
+_COMPONENT_VOTE = _env_float("OPENBRAIN_COMPONENT_VOTE", 0.0)
+
 # Vector-similarity suppression floor: drop candidates whose best vector match is
 # below this rather than returning the least-bad of several poor results. 0.0 = OFF
 # (suppress nothing) until an empirical floor is set from the baseline distribution.
@@ -445,6 +454,26 @@ def retrieve_knowledge(
         if boost != 1.0:
             rrf_scores[key] *= boost
         signals[key]["component_boost_applied"] = boost
+
+    # Component vote (see _COMPONENT_VOTE). Ranked per document: chunks collapse to one
+    # result per document later, so a doc's chunks share its vote rank. Added AFTER the
+    # length penalty, so on the whole-doc table a short (penalised) row gets a relatively
+    # larger lift; the chunked store (prod) skips that penalty, so there it is uniform.
+    for key in row_by_key:
+        signals[key]["component_vote_added"] = 0.0
+    if _COMPONENT_VOTE > 0.0:
+        docs: dict[Any, float] = {}
+        for key, row in row_by_key.items():
+            if row.get("status") == "current" and _is_component_row(row):
+                doc = row.get("document_id") or key
+                docs[doc] = max(docs.get(doc, 0.0), rrf_scores[key])
+        doc_rank = {d: i for i, d in enumerate(sorted(docs, key=docs.get, reverse=True))}
+        for key, row in row_by_key.items():
+            doc = row.get("document_id") or key
+            if doc in doc_rank and row.get("status") == "current" and _is_component_row(row):
+                add = _COMPONENT_VOTE / (_RRF_K + doc_rank[doc] + 1)
+                rrf_scores[key] += add
+                signals[key]["component_vote_added"] = add
 
     # Recency net (ADR-018 P1): down-weight OLD current docs in the measured-failure
     # domains so a stale note sinks below fresher truth. EXEMPT: durable-tagged living
