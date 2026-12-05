@@ -78,6 +78,10 @@ CHECKS ARE PART OF THE INGEST (home-lab docs/checks-ledger.md):
   Known gap: an append-only note (no --component) cannot be fetched back - the response
   carries no row id - so only the chunk check runs for it.
 
+  Every accepted write also stamps ~/.claude/last_brain_commit.txt, which session_guard reads to
+  decide whether to nag about committing to the Brain. Only the MCP ingest tool's PostToolUse
+  hook used to write it, so ingests through this script left the nag firing.
+
   --component X  adds the tag `component:X` (ADR-008 identity key). The (system, component:X)
   pair is the supersession identity, so `--system` is REQUIRED with --component — a null
   system is what made the identity unsatisfiable on purpose (ADR-018 P2 / ADR-019).
@@ -296,6 +300,21 @@ def verify_written(base: str, token: str, body: str, system: str | None, compone
         if any(n.get("status") == "current" for n in old):
             problems.append(f"predecessor {superseded_id[:8]} is still current - two current rows")
     return new_id, problems
+
+
+def stamp_brain_commit() -> str | None:
+    """Record this write for session_guard. None = stamped, else why not.
+
+    $OB_LAST_BRAIN_COMMIT overrides the path (test hook). A failed stamp does not fail the
+    ingest: the write happened, and an unstamped file only makes session_guard keep nagging.
+    """
+    p = Path(os.environ.get("OB_LAST_BRAIN_COMMIT")
+             or Path.home() / ".claude" / "last_brain_commit.txt")
+    try:
+        p.write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + "\n")
+    except OSError as exc:
+        return f"could not stamp {p}: {exc}"
+    return None
 
 
 def run_chunk_integrity() -> str | None:
@@ -540,6 +559,9 @@ def main() -> None:
     post: list[str] = []
     notes_out: list[str] = []
     superseded = (plan or {}).get("would_supersede") or {}
+    if resp.get("status") == "accepted":
+        stamp_err = stamp_brain_commit()
+        notes_out.append(stamp_err or "last_brain_commit stamped")
     if resp.get("status") != "accepted":
         post.append(f"response status={resp.get('status')!r} - not accepted")
     elif args.component:

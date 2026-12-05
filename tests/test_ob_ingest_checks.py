@@ -207,3 +207,21 @@ def test_chunk_check_missing_venv_fails_closed(monkeypatch, tmp_path):
     monkeypatch.setattr(ob, "__file__", str(tmp_path / "scripts" / "ob_ingest.py"))
     msg = ob.run_chunk_integrity()
     assert msg and "cannot run" in msg
+
+
+# --- brain-commit-timestamp --------------------------------------------------------------
+
+def test_stamp_writes_utc_timestamp(monkeypatch, tmp_path):
+    f = tmp_path / "last_brain_commit.txt"
+    f.write_text("2026-11-01T22:04:01Z\n")
+    monkeypatch.setenv("OB_LAST_BRAIN_COMMIT", str(f))
+    assert ob.stamp_brain_commit() is None
+    stamp = f.read_text().strip()
+    assert stamp != "2026-11-01T22:04:01Z"
+    assert ob.re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", stamp)
+
+
+def test_stamp_unwritable_path_is_reported(monkeypatch, tmp_path):
+    monkeypatch.setenv("OB_LAST_BRAIN_COMMIT", str(tmp_path / "no-such-dir" / "x.txt"))
+    msg = ob.stamp_brain_commit()
+    assert msg and "could not stamp" in msg
