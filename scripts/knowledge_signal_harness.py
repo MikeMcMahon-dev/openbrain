@@ -31,6 +31,18 @@ Usage:
     python scripts/knowledge_signal_harness.py --landmines-only
     python scripts/knowledge_signal_harness.py --sweep         # boost weight sweep
     python scripts/knowledge_signal_harness.py --json out.json # machine-readable dump
+    python scripts/knowledge_signal_harness.py --table knowledge --boost 1.0   # not prod
+
+PROD CONFIG BY DEFAULT (2026-12-05). Until then this read the whole-doc `knowledge` table with
+the boost OFF, because those are the code defaults - while prod serves `knowledge_chunked` with
+OPENBRAIN_COMPONENT_BOOST=2.0. Every baseline it printed was for a configuration nobody queries.
+Defaults are now the prod values, and the header prints what was used.
+
+TWO DIRECTIONS (2026-12-05). The boost sweep measured only what the boost LIFTS (the component
+doc's rank). Nothing measured what it BURIES, so weight 2.0 passed while pushing an exact-match
+plain note (#1 in both retrievers) to rank 5. `kind: exact` queries name the document that must
+come first; the sweep reports both, and the `exact_match_first` landmine fails at the prod
+weight if any exact doc is not rank 0.
 """
 from __future__ import annotations
 
@@ -53,7 +65,13 @@ load_dotenv(Path(__file__).parent.parent / ".env.local")
 os.environ["OPENBRAIN_READ_TARGET"] = "knowledge"
 
 from api import knowledge_retrieval as kr  # noqa: E402
-from api._openbrain_api import get_db_conn, retrieve_for_query  # noqa: E402
+from api._openbrain_api import embedding_request, get_db_conn, retrieve_for_query  # noqa: E402
+
+# What prod serves. Read 2026-12-05 off live search results (`chunked: true`,
+# `component_boost_applied: 2.0`), not from Vercel env (values are encrypted there).
+# Change these when prod changes; the header flags any run that is not prod.
+PROD_TABLE = "knowledge_chunked"
+PROD_BOOST = 2.0
 
 # ---------------------------------------------------------------------------
 # Query set — grounded in the real corpus (discovered 2026-07-30):
@@ -83,6 +101,15 @@ QUERIES = [
     # return a confident hit, and top-1 vector similarity should be low.
     {"q": "photosynthesis chloroplast light reaction", "owner": _M, "kind": "noise"},
     {"q": "hashicorp vault unseal proxmox terraform", "owner": _A, "kind": "noise"},
+    # Exact: a plain (non-component) note that is the right answer and must rank FIRST.
+    # The boost must not bury it. Each was measured buried by the 2.0 boost on 2026-12-05
+    # or is an older plain note of the same shape (so one day's notes do not carry the set).
+    {"q": "StanzaLab dns3-ops reboot guard proven red", "owner": _M, "kind": "exact",
+     "doc": "fbb66474-a457-4e2b-8a16-d40cbb2d0a36"},
+    {"q": "home-lab session enforcement of agreed checks ledger pre-commit canaries",
+     "owner": _M, "kind": "exact", "doc": "48164bfa-53db-4a3c-9d9a-65cbacc55cd7"},
+    {"q": "ChatGPT OpenBrain MCP real OAuth local inference session wrap", "owner": _M,
+     "kind": "exact", "doc": "8c775026-8b7b-4386-820e-92f484919781"},
 ]
 
 # The cross-tenant boundary we assert never leaks (Annie must never see Mike's rows).
@@ -138,13 +165,16 @@ def measure_query(spec: dict, n: int = 5) -> dict:
     """Run one query over ALL statuses (so stale/superseded rows can compete — the
     condition the boost must fix) and capture the raw signals per result."""
     q, owner = spec["q"], spec["owner"]
-    rows = kr.retrieve_knowledge(q, n, owner, filters={"status": None})
+    # exact queries use the prod default (current only) - that is what a real search sees
+    filters = None if spec["kind"] == "exact" else {"status": None}
+    rows = kr.retrieve_knowledge(q, n, owner, filters=filters)
     per = []
     for i, r in enumerate(rows):
         s = r.get("signals", {})
         tags = r.get("tags") or []
         per.append({
             "rank": i,
+            "doc": str(r.get("document_id") or r.get("id")),
             "vector_similarity": _fnum(s.get("vector_similarity")),
             "lexical_score": _fnum(s.get("lexical_score")),
             "retrievers_hit": s.get("retrievers_hit"),
@@ -172,6 +202,9 @@ def measure_query(spec: dict, n: int = 5) -> dict:
         "mean_vsim": round(statistics.mean(vsims), 5) if vsims else None,
         "overlap_count": sum(1 for p in per if p["retrievers_hit"] == 2),
         "component_current_rank": comp_rank,
+        # rank of the doc an `exact` query names; None = not in the top n (a failure)
+        "expected_rank": (next((p["rank"] for p in per if p["doc"] == spec["doc"]), None)
+                          if spec.get("doc") else None),
         "results": per,
     }
 
@@ -319,8 +352,27 @@ def inv_vector_recall() -> tuple[str, bool, str]:
             else f"vector MISS — recall regressed (probes reverted?): {s.get('vector_rank')}")
 
 
+def inv_exact_match_first() -> tuple[str, bool, str]:
+    """At the weight under test, every `exact` query's named doc must rank first.
+    The other direction of boost_safety: that checks the boost lifts what it should; this
+    checks it does not bury a plain note that is plainly the best match (2026-12-05)."""
+    specs = [s for s in QUERIES if s["kind"] == "exact"]
+    if not specs:
+        return ("exact_match_first", False, "no exact queries defined - cannot evaluate")
+    bad = []
+    for spec in specs:
+        r = measure_query(spec)
+        rank = r["expected_rank"]
+        if rank != 0:
+            bad.append(f"{spec['doc'][:8]}@{'-' if rank is None else rank}")
+    return ("exact_match_first", not bad,
+            f"{len(specs)}/{len(specs)} first at boost={kr._COMPONENT_BOOST}" if not bad
+            else f"BURIED at boost={kr._COMPONENT_BOOST}: {', '.join(bad)}")
+
+
 LANDMINES = [inv_owner_isolation, inv_status_default, inv_shim_contract,
-             inv_signal_sanity, inv_suppression, inv_boost_safety, inv_vector_recall]
+             inv_signal_sanity, inv_suppression, inv_boost_safety, inv_vector_recall,
+             inv_exact_match_first]
 
 
 def run_landmines() -> list[tuple[str, bool, str]]:
@@ -342,10 +394,11 @@ def run_sweep(weights=(1.0, 1.5, 2.0, 3.0, 5.0)) -> list[dict]:
     try:
         for w in weights:
             kr._COMPONENT_BOOST = w
-            recs = [measure_query(s) for s in QUERIES if s["kind"] == "component"]
+            recs = [measure_query(s) for s in QUERIES if s["kind"] in ("component", "exact")]
             for r in recs:
-                rows.append({"weight": w, "query": r["query"],
+                rows.append({"weight": w, "query": r["query"], "kind": r["kind"],
                              "component_current_rank": r["component_current_rank"],
+                             "expected_rank": r["expected_rank"],
                              "top1_vsim": r["top1_vsim"], "n": r["n"]})
     finally:
         kr._COMPONENT_BOOST = saved
@@ -408,11 +461,15 @@ def print_landmines(results: list[tuple[str, bool, str]]) -> bool:
 
 
 def print_sweep(rows: list[dict]) -> None:
-    print("\n=== COMPONENT-BOOST SWEEP (rank of the component:current doc per weight) ===")
-    print(f"  {'weight':>7} {'query':<40} {'comp@rank':>9} {'top1_vsim':>9}")
+    print("\n=== COMPONENT-BOOST SWEEP: what it lifts (component) AND what it buries (exact) ===")
+    print("  component: rank of the component:current doc (lower is better)")
+    print("  exact:     rank of the named plain doc - must be 0; '-' = pushed out of the top 5")
+    print(f"  {'weight':>7} {'kind':<9} {'query':<40} {'rank':>5} {'top1_vsim':>9}")
     for r in rows:
-        print(f"  {r['weight']:>7} {r['query'][:40]:<40} "
-              f"{str(r['component_current_rank']):>9} {_p(r['top1_vsim']):>9}")
+        rank = r["component_current_rank"] if r["kind"] == "component" else r["expected_rank"]
+        flag = "  <- BURIED" if r["kind"] == "exact" and rank != 0 else ""
+        print(f"  {r['weight']:>7} {r['kind']:<9} {r['query'][:40]:<40} "
+              f"{'-' if rank is None else rank:>5} {_p(r['top1_vsim']):>9}{flag}")
 
 
 # ---------------------------------------------------------------------------
@@ -421,12 +478,35 @@ def main() -> int:
     ap.add_argument("--landmines-only", action="store_true")
     ap.add_argument("--sweep", action="store_true")
     ap.add_argument("--json", type=str, default=None, help="write full results to this path")
+    ap.add_argument("--table", default=PROD_TABLE,
+                    help=f"read table (default {PROD_TABLE}, what prod serves)")
+    ap.add_argument("--boost", type=float, default=PROD_BOOST,
+                    help=f"component boost (default {PROD_BOOST}, the prod value)")
     args = ap.parse_args()
+    os.environ["OPENBRAIN_KNOWLEDGE_TABLE"] = args.table
+    kr._COMPONENT_BOOST = args.boost
+
+    # Retrieval swallows an embedding failure and quietly runs lexical-only. Every number
+    # below would then describe a system prod is not (2026-12-05: a 401 from an expired
+    # local key produced a full, plausible-looking sweep with no vector signal at all).
+    try:
+        probe = embedding_request("harness embedding probe")
+    except Exception as exc:  # noqa: BLE001 - any failure means no vector leg
+        probe, why = None, f"{type(exc).__name__}: {exc}"
+    else:
+        why = "embedding_request returned nothing"
+    if not probe:
+        print(f"CANNOT MEASURE: vector retrieval is down locally ({why}).\n"
+              "  Results would be lexical-only, which is not what prod serves. Fix the "
+              "embedding key in .env.local and re-run.")
+        return 2
 
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     print(f"Knowledge Signal & Landmine Harness — {ts}")
-    print(f"READ_TARGET={os.environ['OPENBRAIN_READ_TARGET']} "
+    print(f"READ_TARGET={os.environ['OPENBRAIN_READ_TARGET']} table={kr._knowledge_table()} "
           f"boost={kr._COMPONENT_BOOST} suppression_floor={kr._VECTOR_SUPPRESSION_FLOOR}")
+    if (kr._knowledge_table(), kr._COMPONENT_BOOST) != (PROD_TABLE, PROD_BOOST):
+        print(f"  NOTE: not the prod configuration ({PROD_TABLE}, boost {PROD_BOOST})")
 
     payload: dict = {"timestamp": ts}
 
