@@ -64,6 +64,20 @@ TAGS ARE PRE-CHECKED (ADR-012):
   do not pass --allow-unknown-tags to make the stop go away. That flag exists for the case
   where parking in the queue is the intent.
 
+CHECKS ARE PART OF THE INGEST (home-lab docs/checks-ledger.md):
+  Each was a documented rule that got skipped in practice, so it now runs on every ingest.
+  Before writing (exit 2, nothing written), for --component ingests:
+    - the --file must be byte-identical to origin/main (after a fetch). --unmerged-ok "<why>"
+      overrides, and prints the reason.
+    - the component must not already be current under a DIFFERENT --system (that would create
+      a second current row instead of updating).
+  After writing (exit 3 = written but NOT verified):
+    - --component: exactly one current row for the component, carrying the exact text sent,
+      and the superseded predecessor no longer current.
+    - every ingest: chunk_integrity_check.py (needs open-brain/.venv).
+  Known gap: an append-only note (no --component) cannot be fetched back - the response
+  carries no row id - so only the chunk check runs for it.
+
   --component X  adds the tag `component:X` (ADR-008 identity key). The (system, component:X)
   pair is the supersession identity, so `--system` is REQUIRED with --component — a null
   system is what made the identity unsatisfiable on purpose (ADR-018 P2 / ADR-019).
@@ -72,7 +86,10 @@ TAGS ARE PRE-CHECKED (ADR-012):
 import argparse
 import json
 import os
+import re
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -174,6 +191,129 @@ def unknown_tags(plan: dict, requested: list[str]) -> tuple[list[str], bool]:
     return list(report.get("unknown") or []), True
 
 
+# --- Checks that are part of the ingest, not steps after it (home-lab docs/checks-ledger.md) ---
+# Each of these was a documented rule that got skipped: an agreed check that someone has to
+# remember is a doc with extra steps. Here they run on every ingest, and a failure is an exit code.
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def fetch_notes(base: str, token: str, ids: list[str]) -> list[dict]:
+    req = urllib.request.Request(
+        base.rstrip("/") + "/api/fetch",
+        data=json.dumps({"ids": ids}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode()).get("notes") or []
+
+
+def check_source_is_merged(path: str | None) -> tuple[bool, str]:
+    """Living docs come from merged main. (ok, message). Not a file, or not in a git repo = ok:
+    there is nothing to be stale against. In a repo, the file must be byte-identical to
+    origin/main's copy after a fresh fetch. Fails CLOSED if git cannot answer.
+    Ledger: ingest-from-merged-main (2026-12-04 a re-ingest ran from a main without the fix)."""
+    if not path:
+        return True, "source is stdin - merged-main check not applicable"
+    f = Path(path).resolve()
+
+    def git(*a: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(f.parent), *a], capture_output=True, text=True)
+
+    top = git("rev-parse", "--show-toplevel")
+    if top.returncode != 0:
+        return True, f"{f.name} is not in a git repo - merged-main check not applicable"
+    root = Path(top.stdout.strip())
+    rel = f.relative_to(root).as_posix()
+    if git("fetch", "-q", "origin", "main").returncode != 0:
+        return False, f"cannot fetch origin/main in {root} to confirm {rel} is merged"
+    shown = subprocess.run(["git", "-C", str(root), "show", f"origin/main:{rel}"],
+                           capture_output=True)
+    if shown.returncode != 0:
+        return False, f"{rel} does not exist on origin/main - merge its PR first"
+    if shown.stdout != f.read_bytes():
+        return False, (f"{rel} differs from origin/main - ingest from merged main (check "
+                       f"`gh pr view N --json state` says MERGED, then pull)")
+    return True, f"{rel} matches origin/main"
+
+
+def check_component_not_elsewhere(plan: dict, component: str, system: str | None) -> str | None:
+    """None = ok. A --component ingest that would supersede nothing, while the same component
+    is current under ANOTHER system, would create a second current row instead of updating.
+    Ledger: one-row-per-component (wrong --system on the first qnap-gotchas attempt, 2026-12-03)."""
+    if plan.get("would_supersede"):
+        return None
+    comp = component.removeprefix("component:")
+    for d in (plan.get("current_state") or {}).get("similar_living_docs") or []:
+        if d.get("component_key") == comp:
+            return (f"component:{comp} is already current under system={d.get('system')!r} "
+                    f"(row {str(d.get('id'))[:8]}), not {system!r}. This would create a SECOND "
+                    f"current row. Re-run with --system {d.get('system')}.")
+    return None
+
+
+def current_component_rows(base: str, token: str, body: str, system: str | None,
+                           component: str) -> list[str]:
+    """Ids of the current living docs for (system, component), via the read-only plan."""
+    comp = component.removeprefix("component:")
+    plan = fetch_plan(base, token, body, system, comp, [])
+    return [d["id"] for d in (plan.get("current_state") or {}).get("living_docs_in_system") or []
+            if d.get("component_key") == comp]
+
+
+def verify_written(base: str, token: str, body: str, system: str | None, component: str,
+                   superseded_id: str | None) -> tuple[str | None, list[str]]:
+    """(new row id, problems). [] = ok. After the write there must be exactly ONE current row for
+    the component, carrying the exact text sent, and a superseded predecessor must no longer be
+    current. 'accepted' has meant 'nothing written' (2026-09-05). Ledger: ingest-row-verified.
+
+    The ingest response does not carry the row id (ingest_id is a content hash; the row's
+    document id is assigned by the database), so the row is found through its component. An
+    append-only note has no component and cannot be found this way - see the ledger gap."""
+    want = _norm(body)
+    rows: list[str] = []
+    for _ in range(6):                             # allow ~30s for the write to become visible
+        rows = current_component_rows(base, token, body, system, component)
+        if len(rows) == 1 and rows[0] != superseded_id:
+            break
+        time.sleep(5)
+    if not rows:
+        return None, [f"no current row for component:{component} 30s after 'accepted' - "
+                      f"nothing was written"]
+    if len(rows) > 1:
+        return None, [f"{len(rows)} current rows for component:{component} - expected exactly 1"]
+    new_id, problems = rows[0], []
+    notes = sorted(fetch_notes(base, token, [new_id]), key=lambda n: n.get("chunk_index") or 0)
+    if not notes:
+        return new_id, [f"row {new_id} is listed as current but fetch returned nothing"]
+    if _norm("\n\n".join(n.get("text") or "" for n in notes)) != want:
+        problems.append(f"current row {new_id[:8]} does not carry the text that was sent - "
+                        f"the write did not replace it")
+    if superseded_id and superseded_id != new_id:
+        old = fetch_notes(base, token, [superseded_id])
+        if any(n.get("status") == "current" for n in old):
+            problems.append(f"predecessor {superseded_id[:8]} is still current - two current rows")
+    return new_id, problems
+
+
+def run_chunk_integrity() -> str | None:
+    """None = ok. Runs open-brain's chunk_integrity_check.py with the venv that has psycopg.
+    Fails CLOSED if the venv or script is missing. Ledger: chunk-integrity-after-ingest
+    (documented in docs/gotchas/README.md, skipped on four ingests 2026-12-05)."""
+    root = Path(__file__).resolve().parent.parent
+    py, script = root / ".venv" / "bin" / "python3", root / "scripts" / "chunk_integrity_check.py"
+    if not py.exists() or not script.exists():
+        return f"cannot run the chunk integrity check: {py} or {script} missing"
+    r = subprocess.run([str(py), str(script)], capture_output=True, text=True, cwd=root)
+    last = (r.stdout.strip().splitlines() or [""])[-1]
+    if r.returncode != 0:
+        return (f"chunk integrity check FAILED (exit {r.returncode}): {last}\n"
+                f"   fix: .venv/bin/python3 scripts/backfill_orphan_chunks.py --execute")
+    return None
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Direct OpenBrain ingest (bypasses the MCP-edge WAF).")
     p.add_argument("--file", help="file containing the note body; default: stdin")
@@ -219,6 +359,10 @@ def main() -> None:
                         "sends no plan_token, so it will be REJECTED once "
                         "OPENBRAIN_REQUIRE_INGEST_PLAN is on.")
     p.set_defaults(do_plan=True)
+    p.add_argument("--unmerged-ok", dest="unmerged_ok", metavar="REASON",
+                   help="living-doc ingest from a file that is NOT identical to origin/main. "
+                        "Requires a reason, which is printed. The default refuses: living docs "
+                        "are ingested from merged main.")
     p.add_argument("--endpoint", default="/api/ingest")
     p.add_argument("--base", default=DEFAULT_BASE)
     p.add_argument("--token", help="override; else $OPENBRAIN_TOOL_ACCESS_TOKEN or .env.local")
@@ -264,14 +408,37 @@ def main() -> None:
     if args.do_plan:
         plan = fetch_plan(args.base, token, body, args.system, args.component, tags)
 
+    # Pre-write checks for living docs. Shown in --plan; they STOP a real ingest (exit 2).
+    pre_problems: list[str] = []
+    if args.component:
+        ok, msg = check_source_is_merged(args.file)
+        if not ok:
+            if args.unmerged_ok:
+                print(f"!! source not merged ({msg}) - proceeding: --unmerged-ok "
+                      f"{args.unmerged_ok!r}")
+            else:
+                pre_problems.append(msg)
+        if plan is not None:
+            dup = check_component_not_elsewhere(plan, args.component, args.system)
+            if dup:
+                pre_problems.append(dup)
+
     if args.plan:
         if plan is None:
             sys.exit("error: --plan and --no-plan are contradictory")
         print("PLAN — nothing written.\n")
         print_plan(plan, args.system)
         print(f"\n{plan.get('decision_required', '')}")
+        for prob in pre_problems:
+            print(f"\n!! a real ingest would STOP: {prob}")
         print(f"\nplan_token (valid {plan.get('expires_in')}s):\n{plan.get('plan_token')}")
         return
+
+    if pre_problems:
+        print("STOPPED — pre-write check failed. Nothing written.\n")
+        for prob in pre_problems:
+            print(f"  - {prob}")
+        sys.exit(2)
 
     if plan is not None:
         payload["plan_token"] = plan["plan_token"]
@@ -357,12 +524,52 @@ def main() -> None:
             for line in queued:
                 print(f"\n!! {line}")
     except urllib.error.HTTPError as e:
-        body = e.read().decode(errors="replace")[:500]
-        if "Cloudflare" in body or "you have been blocked" in body:
-            sys.exit(f"error: HTTP {e.code} — WAF block (unexpected on the direct path)\n{body}")
-        sys.exit(f"error: HTTP {e.code}\n{body}")
+        err = e.read().decode(errors="replace")[:500]
+        if "Cloudflare" in err or "you have been blocked" in err:
+            sys.exit(f"error: HTTP {e.code} — WAF block (unexpected on the direct path)\n{err}")
+        sys.exit(f"error: HTTP {e.code}\n{err}")
     except urllib.error.URLError as e:
         sys.exit(f"error: {e}")
+
+    # Post-write checks. The write has happened; these decide whether it can be called done.
+    # Exit 3 = written but NOT verified - look before trusting it.
+    try:
+        resp = json.loads(raw)
+    except ValueError:
+        resp = {}
+    post: list[str] = []
+    notes_out: list[str] = []
+    superseded = (plan or {}).get("would_supersede") or {}
+    if resp.get("status") != "accepted":
+        post.append(f"response status={resp.get('status')!r} - not accepted")
+    elif args.component:
+        try:
+            new_id, probs = verify_written(args.base, token, body, args.system, args.component,
+                                           superseded.get("id"))
+            post += probs
+            if new_id and not probs:
+                notes_out.append(f"row {new_id[:8]} is the one current component:"
+                                 f"{args.component.removeprefix('component:')} row, exact text"
+                                 + (f"; predecessor {superseded['id'][:8]} retired"
+                                    if superseded.get("id") else ""))
+        except (urllib.error.URLError, ValueError, SystemExit) as e:
+            post.append(f"could not read the row back to verify it: {e}")
+    else:
+        notes_out.append("row NOT verified: append-only notes have no component and the response "
+                         "carries no row id (known gap, checks-ledger ingest-row-verified)")
+    chunk = run_chunk_integrity()
+    if chunk:
+        post.append(chunk)
+    else:
+        notes_out.append("chunk integrity OK")
+    print("\n" + "-" * 60)
+    if post:
+        print("INGEST NOT VERIFIED — written, but these checks failed:")
+        for prob in post:
+            print(f"  - {prob}")
+        sys.exit(3)
+    head = "VERIFIED: " if args.component else "ACCEPTED, PARTLY VERIFIED: "
+    print(head + "; ".join(notes_out))
 
 
 if __name__ == "__main__":
