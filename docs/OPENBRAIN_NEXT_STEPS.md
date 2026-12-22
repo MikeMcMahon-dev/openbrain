@@ -4,6 +4,18 @@ This document tracks planned improvements for the OpenBrain system.
 
 ---
 
+## Follow-ups from the ranking switch (2026-12-22)
+
+- [ ] **Recency should key on `valid_from`, not ingest time.** A fact ingested late (with `--valid-from`
+  in the past) currently looks fresh to the recency net. Measure how many current rows have
+  `valid_from` well before `created_at` before changing anything.
+- [ ] **Ad-hoc retrieval scripts default to the unchunked `knowledge` table.** Prod reads
+  `knowledge_chunked`, so a probe without `OPENBRAIN_KNOWLEDGE_TABLE=knowledge_chunked` tests the wrong
+  data and looks plausible doing it (it happened during the vote calibration). Make the default match
+  prod, or refuse to run when it's unset.
+- [ ] **(home-lab) `repo_guard.py` false positive on `gh api`.** It flagged a read-only `gh api` call.
+  Lives in `claude-session-controls/hooks/`; noted here so it isn't lost.
+
 ## Tutoring-integrity trip-wire + Custom GPT retirement — follow-ups (2026-11-01)
 
 Shipped: #142 (token-owner binding), #143 (trip-wire, fail-closed crons/report, migration 015),
